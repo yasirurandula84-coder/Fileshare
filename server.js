@@ -102,16 +102,24 @@ const partnerAdminSchema = new mongoose.Schema({
     updatedAt: { type: Date, default: Date.now }
 });
 
-const mediaVaultSchema = new mongoose.Schema({
+const vaultPostSchema = new mongoose.Schema({
     token: { type: String, required: true, unique: true },
     ownerId: { type: String, required: true },
     targetChannel: { type: String, required: true },
     caption: { type: String, default: '' },
     thumbFileId: { type: String, required: true },
-    vaultItems: [{
-        msgId: Number,
-        type: String // 'video' | 'document' | 'photo'
-    }],
+    vaultItems: {
+        type: [
+            new mongoose.Schema(
+                {
+                    msgId: { type: Number, required: true },
+                    type: { type: String, required: true }
+                },
+                { _id: false }
+            )
+        ],
+        default: []
+    },
     protectContent: { type: Boolean, default: true },
     autoDeleteMinutes: { type: Number, default: 30 },
     views: { type: Number, default: 0 },
@@ -125,8 +133,11 @@ const unlockTicketSchema = new mongoose.Schema({
     createdAt: { type: Date, default: Date.now, expires: 900 } // Valid 15 mins
 });
 
+delete mongoose.models.MediaVault;
+delete mongoose.models.VaultPost;
+
 const PartnerAdmin = mongoose.model('PartnerAdmin', partnerAdminSchema);
-const MediaVault = mongoose.model('MediaVault', mediaVaultSchema);
+const VaultPost = mongoose.model('VaultPost', vaultPostSchema);
 const UnlockTicket = mongoose.model('UnlockTicket', unlockTicketSchema);
 
 async function getOrCreatePartner(adminId) {
@@ -247,8 +258,8 @@ async function startUploadFlow(ctx) {
 
 async function sendStatsView(ctx, edit = false) {
     const adminId = String(ctx.from.id);
-    const recentPosts = await MediaVault.find({ ownerId: adminId }).sort({ createdAt: -1 }).limit(10);
-    const allUserPosts = await MediaVault.find({ ownerId: adminId }, { views: 1 });
+    const recentPosts = await VaultPost.find({ ownerId: adminId }).sort({ createdAt: -1 }).limit(10);
+    const allUserPosts = await VaultPost.find({ ownerId: adminId }, { views: 1 });
 
     const totalPosts = allUserPosts.length;
     const totalViews = allUserPosts.reduce((sum, item) => sum + (item.views || 0), 0);
@@ -500,7 +511,7 @@ adminBot.on('photo', async (ctx) => {
     if (session.mode === 'upload_media') {
         try {
             const copied = await ctx.telegram.copyMessage(DB_CHANNEL_ID, ctx.chat.id, ctx.message.message_id);
-            session.draft.mediaItems.push({ msgId: copied.message_id, type: 'photo' });
+            session.draft.mediaItems.push({ msgId: Number(copied.message_id), type: 'photo' });
             return ctx.reply(
                 `📥 Added photo to Vault batch (<b>${session.draft.mediaItems.length}</b> item(s)).\n` +
                 `Send more videos/photos/files or tap <b>Publish Now</b>.`,
@@ -535,7 +546,7 @@ adminBot.on(['video', 'document'], async (ctx) => {
     const mediaType = ctx.message.video ? 'video' : 'document';
     try {
         const copied = await ctx.telegram.copyMessage(DB_CHANNEL_ID, ctx.chat.id, ctx.message.message_id);
-        session.draft.mediaItems.push({ msgId: copied.message_id, type: mediaType });
+        session.draft.mediaItems.push({ msgId: Number(copied.message_id), type: mediaType });
 
         return ctx.reply(
             `📥 Added ${mediaType} to Vault batch (<b>${session.draft.mediaItems.length}</b> item(s)).\n` +
@@ -690,14 +701,18 @@ async function publishDraft(ctx) {
 
     try {
         const token = crypto.randomBytes(6).toString('hex');
+        const cleanItems = session.draft.mediaItems.map(item => ({
+            msgId: Number(item.msgId),
+            type: String(item.type)
+        }));
 
-        await MediaVault.create({
+        await VaultPost.create({
             token,
             ownerId: adminId,
             targetChannel: partner.targetChannel,
             caption: session.draft.caption,
             thumbFileId: session.draft.thumbFileId,
-            vaultItems: session.draft.mediaItems,
+            vaultItems: cleanItems,
             protectContent: partner.protectContent,
             autoDeleteMinutes: partner.autoDeleteMinutes
         });
@@ -705,8 +720,8 @@ async function publishDraft(ctx) {
         const cleanBotUser = VIDEO_BOT_USERNAME.replace(/^@/, '').trim();
         const deepLink = `https://t.me/${cleanBotUser}?start=${token}`;
         const postCaption = session.draft.caption
-            ? `${escapeHtml(session.draft.caption)}\n\n📦 <b>Files:</b> ${session.draft.mediaItems.length}`
-            : `📦 <b>Files:</b> ${session.draft.mediaItems.length}`;
+            ? `${escapeHtml(session.draft.caption)}\n\n📦 <b>Files:</b> ${cleanItems.length}`
+            : `📦 <b>Files:</b> ${cleanItems.length}`;
 
         await adminBot.telegram.sendPhoto(partner.targetChannel, session.draft.thumbFileId, {
             caption: postCaption,
@@ -795,7 +810,7 @@ async function deliverVaultContent(ctx, vaultDoc) {
     );
 
     // Increment full view counter on successful delivery
-    await MediaVault.updateOne({ _id: vaultDoc._id }, { $inc: { views: 1 } });
+    await VaultPost.updateOne({ _id: vaultDoc._id }, { $inc: { views: 1 } });
 
     const delayMs = (vaultDoc.autoDeleteMinutes || 30) * 60 * 1000;
     setTimeout(async () => {
@@ -830,7 +845,7 @@ videoBot.start(async (ctx) => {
             );
         }
 
-        const vaultDoc = await MediaVault.findOne({ token: ticketDoc.token });
+        const vaultDoc = await VaultPost.findOne({ token: ticketDoc.token });
         await UnlockTicket.deleteOne({ _id: ticketDoc._id });
 
         if (!vaultDoc) {
@@ -844,7 +859,7 @@ videoBot.start(async (ctx) => {
     }
 
     // Initial entry from channel's "Watch Full Video" button: ?start=<token>
-    const vaultDoc = await MediaVault.findOne({ token: payload });
+    const vaultDoc = await VaultPost.findOne({ token: payload });
     if (!vaultDoc) {
         return ctx.reply(
             '⚠️ <b>Warning:</b> Video link is invalid or expired.',
@@ -897,7 +912,7 @@ app.get('/vault-gate', async (req, res) => {
         return res.status(400).send('<h3 style="color:#fff;background:#09090b;padding:40px;font-family:sans-serif;">Missing session parameters.</h3>');
     }
 
-    const vaultDoc = await MediaVault.findOne({ token });
+    const vaultDoc = await VaultPost.findOne({ token });
     if (!vaultDoc) {
         return res.status(404).send('<h3 style="color:#fff;background:#09090b;padding:40px;font-family:sans-serif;">Vault item not found.</h3>');
     }
@@ -1186,7 +1201,7 @@ app.post('/api/issue-unlock', async (req, res) => {
             return res.status(400).json({ ok: false, error: 'Invalid request' });
         }
 
-        const vaultDoc = await MediaVault.findOne({ token: String(token) });
+        const vaultDoc = await VaultPost.findOne({ token: String(token) });
         if (!vaultDoc) {
             return res.status(404).json({ ok: false, error: 'Content not found' });
         }
