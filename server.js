@@ -42,6 +42,13 @@ function normalizeChannel(input) {
     return cleaned.startsWith('-') ? cleaned : `@${cleaned}`;
 }
 
+function escapeHtml(str = '') {
+    return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+}
+
 // ==========================================
 // 2. MONGODB MODELS (FRESH MULTI-TENANT)
 // ==========================================
@@ -98,12 +105,11 @@ async function getOrCreatePartner(adminId) {
 }
 
 // ==========================================
-// 3. BOTS INITIALIZATION
+// 3. BOTS & SESSION STATE
 // ==========================================
 const adminBot = new Telegraf(ADMIN_BOT_TOKEN);
 const videoBot = new Telegraf(VIDEO_BOT_TOKEN);
 
-// Admin interactive wizard/input state (in-memory per adminId)
 const adminSessions = new Map();
 
 function getSession(adminId) {
@@ -122,23 +128,23 @@ function getSession(adminId) {
 }
 
 // ==========================================
-// 4. ADMIN BOT UI & FLOWS
+// 4. ADMIN BOT PANEL, STATS & FLOWS
 // ==========================================
 function buildPanelText(partner) {
     const ads = [0, 1, 2].map(i => {
         const link = partner.adLinks[i];
-        return `• Ad ${i + 1}: ${link ? `<code>${link}</code>` : '<i>Not set</i>'}`;
+        return `• Ad ${i + 1}: ${link ? `<code>${escapeHtml(link)}</code>` : '<i>Not set</i>'}`;
     }).join('\n');
 
     return (
-        `🎛️ <b>PARTNER ADMIN STUDIO</b>\n` +
+        `🎛️ <b>PARTNER ADMIN SETTINGS</b>\n` +
         `━━━━━━━━━━━━━━━━━━━━━━\n` +
-        `📢 <b>Post Channel:</b> ${partner.targetChannel ? `<code>${partner.targetChannel}</code>` : '<i>Not set (Required)</i>'}\n` +
+        `📢 <b>Post Channel:</b> ${partner.targetChannel ? `<code>${escapeHtml(partner.targetChannel)}</code>` : '<i>Not set (Required)</i>'}\n` +
         `🛡️ <b>Forward/Save Lock:</b> <b>${partner.protectContent ? 'ENABLED 🔒' : 'OFF 🔓'}</b>\n` +
         `⏱️ <b>Auto-Delete Timer:</b> <b>${partner.autoDeleteMinutes} mins</b>\n\n` +
         `🔗 <b>Ad Links (Max 3):</b>\n${ads}\n` +
         `━━━━━━━━━━━━━━━━━━━━━━\n` +
-        `Select an action below:`
+        `Choose an option below:`
     );
 }
 
@@ -162,7 +168,8 @@ function buildPanelKeyboard(partner) {
             Markup.button.callback('⏱️ Timer: 30m', 'adm_timer_30'),
             Markup.button.callback('⏱️ Timer: 60m', 'adm_timer_60')
         ],
-        [Markup.button.callback('📤 New Video Post', 'adm_start_upload')]
+        [Markup.button.callback('📤 Create Post', 'adm_start_upload')],
+        [Markup.button.callback('📊 My Stats & Views', 'adm_stats')]
     ]);
 }
 
@@ -177,6 +184,68 @@ async function sendAdminPanel(ctx, edit = false) {
     return ctx.reply(text, { parse_mode: 'HTML', ...keyboard });
 }
 
+async function startUploadFlow(ctx) {
+    const partner = await getOrCreatePartner(ctx.from.id);
+    if (!partner.targetChannel) {
+        return ctx.reply(
+            '⚠️ Please set your <b>Post Channel</b> first using <code>/settings</code> or <b>📢 Set Post Channel</b>.',
+            { parse_mode: 'HTML' }
+        );
+    }
+
+    const session = getSession(ctx.from.id);
+    session.mode = 'upload_thumb';
+    session.draft = { thumbFileId: null, caption: '', mediaItems: [] };
+
+    return ctx.reply(
+        `🖼️ <b>Step 1/3: Send Thumbnail Image</b>\n\n` +
+        `Send the photo that will appear on your channel post.\n` +
+        `Type /cancel to abort.`,
+        { parse_mode: 'HTML' }
+    );
+}
+
+async function sendStatsView(ctx, edit = false) {
+    const adminId = String(ctx.from.id);
+    const recentPosts = await MediaVault.find({ ownerId: adminId }).sort({ createdAt: -1 }).limit(10);
+    const allUserPosts = await MediaVault.find({ ownerId: adminId }, { views: 1 });
+
+    const totalPosts = allUserPosts.length;
+    const totalViews = allUserPosts.reduce((sum, item) => sum + (item.views || 0), 0);
+
+    let listText = '<i>No posts published yet.</i>';
+    if (recentPosts.length > 0) {
+        listText = recentPosts.map((p, idx) => {
+            const rawLabel = p.caption
+                ? (p.caption.length > 26 ? p.caption.slice(0, 26) + '...' : p.caption)
+                : `Vault #${p.token}`;
+            return `${idx + 1}. <b>${escapeHtml(rawLabel)}</b> — 👁️ <b>${p.views || 0}</b> full views`;
+        }).join('\n');
+    }
+
+    const text =
+        `📊 <b>YOUR VIDEO STATS</b>\n` +
+        `━━━━━━━━━━━━━━━━━━━━━━\n` +
+        `🎬 <b>Total Posts:</b> <b>${totalPosts}</b>\n` +
+        `👁️ <b>Total Full Views:</b> <b>${totalViews}</b>\n\n` +
+        `📌 <b>Recent Posts (Latest ${recentPosts.length}):</b>\n${listText}\n` +
+        `━━━━━━━━━━━━━━━━━━━━━━`;
+
+    const kb = Markup.inlineKeyboard([
+        [
+            Markup.button.callback('🔄 Refresh', 'adm_stats'),
+            Markup.button.callback('⚙️ Settings', 'adm_open_panel')
+        ],
+        [Markup.button.callback('📤 Create Post', 'adm_start_upload')]
+    ]);
+
+    if (edit && ctx.callbackQuery) {
+        return ctx.editMessageText(text, { parse_mode: 'HTML', ...kb }).catch(() => {});
+    }
+    return ctx.reply(text, { parse_mode: 'HTML', ...kb });
+}
+
+// Slash Commands
 adminBot.start(async (ctx) => {
     const session = getSession(ctx.from.id);
     session.mode = null;
@@ -184,12 +253,14 @@ adminBot.start(async (ctx) => {
     await getOrCreatePartner(ctx.from.id);
 
     await ctx.reply(
-        `⚡ <b>VAULT PARTNER NETWORK</b>\n` +
+        `⚡ <b>VAULT PARTNER STUDIO</b>\n` +
         `━━━━━━━━━━━━━━━━━━━━━━\n` +
-        `Create your own ad-monetized video distribution pipeline without building a separate bot.\n\n` +
-        `✅ Set your channel & up to <b>3 Ad Links</b>\n` +
-        `✅ Auto-publish thumbnail + caption + <b>Watch Full Video</b> button\n` +
-        `✅ All uploaded media is securely stored in the central Vault DB`,
+        `Manage your channel, up to <b>3 Ad Links</b>, and video posts in one place.\n\n` +
+        `Commands:\n` +
+        `• /start — Welcome screen\n` +
+        `• /settings — Channel, ads & lock settings\n` +
+        `• /post — Create & auto-publish a video post\n` +
+        `• /stats — View total & per-video full views`,
         {
             parse_mode: 'HTML',
             ...Markup.inlineKeyboard([
@@ -199,21 +270,33 @@ adminBot.start(async (ctx) => {
     );
 });
 
-adminBot.command('panel', async (ctx) => {
+adminBot.command('settings', async (ctx) => {
     const session = getSession(ctx.from.id);
     session.mode = null;
     await sendAdminPanel(ctx, false);
+});
+
+adminBot.command('post', async (ctx) => {
+    await startUploadFlow(ctx);
+});
+
+adminBot.command('stats', async (ctx) => {
+    const session = getSession(ctx.from.id);
+    session.mode = null;
+    await sendStatsView(ctx, false);
 });
 
 adminBot.command('cancel', async (ctx) => {
     const session = getSession(ctx.from.id);
     session.mode = null;
     session.draft = { thumbFileId: null, caption: '', mediaItems: [] };
-    await ctx.reply('↩️ Current action cancelled.', Markup.inlineKeyboard([
-        [Markup.button.callback('🎛️ Back to Panel', 'adm_open_panel')]
-    ]));
+    await ctx.reply('↩️ Current action cancelled.', {
+        reply_markup: { remove_keyboard: true }
+    });
+    return sendAdminPanel(ctx, false);
 });
 
+// Inline Callbacks
 adminBot.action('adm_open_panel', async (ctx) => {
     await ctx.answerCbQuery();
     const session = getSession(ctx.from.id);
@@ -221,16 +304,45 @@ adminBot.action('adm_open_panel', async (ctx) => {
     await sendAdminPanel(ctx, true);
 });
 
+adminBot.action('adm_stats', async (ctx) => {
+    await ctx.answerCbQuery();
+    await sendStatsView(ctx, true);
+});
+
 adminBot.action('adm_set_channel', async (ctx) => {
     await ctx.answerCbQuery();
     const session = getSession(ctx.from.id);
     session.mode = 'set_channel';
+
     await ctx.reply(
-        `📢 <b>Send Your Target Channel</b>\n\n` +
-        `Send <code>@your_channel_username</code> or <code>-100xxxxxxxxxx</code>.\n` +
-        `<i>Make sure this Admin Bot is added as an Administrator in that channel.</i>\n\n` +
-        `Type /cancel to abort.`,
-        { parse_mode: 'HTML' }
+        `📢 <b>Select Your Post Channel</b>\n\n` +
+        `Tap <b>📢 Choose My Channel</b> below to pick from your channels.\n` +
+        `<i>(You can also type @username or -100... ID manually)</i>`,
+        {
+            parse_mode: 'HTML',
+            reply_markup: {
+                keyboard: [
+                    [
+                        {
+                            text: '📢 Choose My Channel',
+                            request_chat: {
+                                request_id: 101,
+                                chat_is_channel: true,
+                                user_administrator_rights: {
+                                    can_post_messages: true
+                                },
+                                bot_administrator_rights: {
+                                    can_post_messages: true
+                                }
+                            }
+                        }
+                    ],
+                    [{ text: '❌ Cancel' }]
+                ],
+                resize_keyboard: true,
+                one_time_keyboard: true
+            }
+        }
     );
 });
 
@@ -279,26 +391,48 @@ adminBot.action(/^adm_timer_(15|30|60)$/, async (ctx) => {
 
 adminBot.action('adm_start_upload', async (ctx) => {
     await ctx.answerCbQuery();
-    const partner = await getOrCreatePartner(ctx.from.id);
-    if (!partner.targetChannel) {
-        return ctx.reply(
-            '⚠️ Please set your <b>Post Channel</b> first using <b>📢 Set Post Channel</b>.',
-            { parse_mode: 'HTML' }
-        );
-    }
-
-    const session = getSession(ctx.from.id);
-    session.mode = 'upload_thumb';
-    session.draft = { thumbFileId: null, caption: '', mediaItems: [] };
-
-    await ctx.reply(
-        `🖼️ <b>Step 1/3: Send Thumbnail Image</b>\n\n` +
-        `Send the photo that will appear on your channel post.\n` +
-        `Type /cancel to abort.`,
-        { parse_mode: 'HTML' }
-    );
+    await startUploadFlow(ctx);
 });
 
+// Channel Picker Result Handler
+adminBot.on('chat_shared', async (ctx) => {
+    const shared = ctx.message.chat_shared;
+    if (!shared || shared.request_id !== 101) return;
+
+    const channelId = String(shared.chat_id);
+    const adminId = String(ctx.from.id);
+    const session = getSession(adminId);
+
+    let channelDisplay = channelId;
+    try {
+        const chatInfo = await ctx.telegram.getChat(channelId);
+        if (chatInfo && chatInfo.title) {
+            channelDisplay = `${chatInfo.title} (${channelId})`;
+        }
+    } catch {
+        // Fallback to raw ID if info lookup fails
+    }
+
+    await PartnerAdmin.updateOne(
+        { adminId },
+        { $set: { targetChannel: channelId, updatedAt: new Date() } },
+        { upsert: true }
+    );
+
+    session.mode = null;
+
+    await ctx.reply(
+        `✅ <b>Channel Connected!</b>\n📢 <b>Target:</b> <code>${escapeHtml(channelDisplay)}</code>`,
+        {
+            parse_mode: 'HTML',
+            reply_markup: { remove_keyboard: true }
+        }
+    );
+
+    return sendAdminPanel(ctx, false);
+});
+
+// Media & Text Handlers for Upload / Settings
 adminBot.on('photo', async (ctx) => {
     const session = getSession(ctx.from.id);
 
@@ -370,15 +504,21 @@ adminBot.on('text', async (ctx) => {
     const session = getSession(ctx.from.id);
     const adminId = String(ctx.from.id);
 
+    if (text === '❌ Cancel') {
+        session.mode = null;
+        await ctx.reply('↩️ Cancelled.', { reply_markup: { remove_keyboard: true } });
+        return sendAdminPanel(ctx, false);
+    }
+
     if (session.mode === 'set_channel') {
         const formatted = normalizeChannel(text);
         if (!formatted) {
-            return ctx.reply('❌ Invalid channel format. Send `@username` or `-100xxxxxxxxxx`.');
+            return ctx.reply('❌ Invalid channel format. Use the button or send `@username` / `-100xxxxxxxxxx`.');
         }
         try {
             await ctx.telegram.getChat(formatted);
         } catch {
-            return ctx.reply('❌ Could not access that channel. Make sure the bot is in/admin of the channel.');
+            return ctx.reply('❌ Could not access that channel. Make sure the bot is an admin of the channel.');
         }
 
         await PartnerAdmin.updateOne(
@@ -387,7 +527,10 @@ adminBot.on('text', async (ctx) => {
             { upsert: true }
         );
         session.mode = null;
-        await ctx.reply(`✅ Post channel saved: <code>${formatted}</code>`, { parse_mode: 'HTML' });
+        await ctx.reply(`✅ Post channel saved: <code>${escapeHtml(formatted)}</code>`, {
+            parse_mode: 'HTML',
+            reply_markup: { remove_keyboard: true }
+        });
         return sendAdminPanel(ctx, false);
     }
 
@@ -440,7 +583,7 @@ async function publishDraft(ctx) {
         return ctx.reply('⚠️ Send a thumbnail and at least one video/media file before publishing.');
     }
     if (!partner.targetChannel) {
-        return ctx.reply('⚠️ Target post channel is missing. Set it in /panel first.');
+        return ctx.reply('⚠️ Target post channel is missing. Set it in /settings first.');
     }
     if (!VIDEO_BOT_USERNAME) {
         return ctx.reply('❌ VIDEO_BOT_USERNAME is not configured on the server.');
@@ -461,7 +604,7 @@ async function publishDraft(ctx) {
 
     const deepLink = `https://t.me/${VIDEO_BOT_USERNAME.replace(/^@/, '')}?start=${token}`;
     const postCaption = session.draft.caption
-        ? `${session.draft.caption}\n\n📦 <b>Files:</b> ${session.draft.mediaItems.length}`
+        ? `${escapeHtml(session.draft.caption)}\n\n📦 <b>Files:</b> ${session.draft.mediaItems.length}`
         : `📦 <b>Files:</b> ${session.draft.mediaItems.length}`;
 
     try {
@@ -481,12 +624,13 @@ async function publishDraft(ctx) {
     session.draft = { thumbFileId: null, caption: '', mediaItems: [] };
 
     await ctx.reply(
-        `🚀 <b>Published to ${partner.targetChannel}</b>\n` +
+        `🚀 <b>Published to ${escapeHtml(partner.targetChannel)}</b>\n` +
         `🔗 Vault Link: <code>${deepLink}</code>`,
         {
             parse_mode: 'HTML',
             ...Markup.inlineKeyboard([
-                [Markup.button.callback('🎛️ Back to Panel', 'adm_open_panel')]
+                [Markup.button.callback('⚙️ Settings', 'adm_open_panel')],
+                [Markup.button.callback('📊 View Stats', 'adm_stats')]
             ])
         }
     );
@@ -508,7 +652,7 @@ adminBot.action('adm_cancel_draft', async (ctx) => {
 // ==========================================
 // 5. VIDEO BOT (NO COMMANDS — PURE DELIVERY)
 // ==========================================
-async function deliverVaultContent(ctx, vaultDoc, userId) {
+async function deliverVaultContent(ctx, vaultDoc) {
     const statusMsg = await ctx.reply('⚡ <b>Unlocking Vault stream...</b>', { parse_mode: 'HTML' });
     const deliveredMsgIds = [];
 
@@ -537,6 +681,7 @@ async function deliverVaultContent(ctx, vaultDoc, userId) {
         { parse_mode: 'HTML' }
     );
 
+    // Increment full view counter on successful delivery
     await MediaVault.updateOne({ _id: vaultDoc._id }, { $inc: { views: 1 } });
 
     const delayMs = (vaultDoc.autoDeleteMinutes || 30) * 60 * 1000;
@@ -571,7 +716,7 @@ videoBot.start(async (ctx) => {
             return ctx.reply('❌ Content not found.');
         }
 
-        return deliverVaultContent(ctx, vaultDoc, ctx.from.id);
+        return deliverVaultContent(ctx, vaultDoc);
     }
 
     // Initial entry from channel's "Watch Full Video" button: ?start=<token>
@@ -587,9 +732,8 @@ videoBot.start(async (ctx) => {
 
     const miniAppUrl = `${BASE_URL}/vault-gate?token=${encodeURIComponent(payload)}&uid=${encodeURIComponent(String(ctx.from.id))}`;
 
-    // If admin configured no ads, open gate directly or deliver; here we always route through /vault-gate for clean UX
     return ctx.reply(
-        `🎬 <b>${vaultDoc.caption || 'Vault Video Ready'}</b>\n` +
+        `🎬 <b>${escapeHtml(vaultDoc.caption || 'Vault Video Ready')}</b>\n` +
         `Steps required: <b>${ads.length > 0 ? ads.length : 1}</b>`,
         {
             parse_mode: 'HTML',
@@ -600,10 +744,10 @@ videoBot.start(async (ctx) => {
     );
 });
 
-// Reject any extra commands on Video Bot so it stays command-free
+// Keep Video Bot strictly command-free
 videoBot.on('message', async (ctx, next) => {
     if (ctx.message && ctx.message.text && ctx.message.text.startsWith('/')) {
-        return; // Silently ignore commands on Video Bot
+        return;
     }
     return next();
 });
@@ -636,7 +780,7 @@ app.get('/vault-gate', async (req, res) => {
     const safeToken = JSON.stringify(token);
     const safeUid = JSON.stringify(uid);
     const safeBotUsername = JSON.stringify((VIDEO_BOT_USERNAME || '').replace(/^@/, ''));
-    const safeTitle = (vaultDoc.caption || 'Private Vault Stream').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const safeTitle = escapeHtml(vaultDoc.caption || 'Private Vault Stream');
 
     res.send(`<!DOCTYPE html>
 <html lang="en">
@@ -931,13 +1075,22 @@ app.post('/api/issue-unlock', async (req, res) => {
 });
 
 // ==========================================
-// 7. START SERVER & BOTH BOTS
+// 7. START SERVER, COMMAND MENU & BOTH BOTS
 // ==========================================
 app.listen(PORT, async () => {
     console.log(`🌐 Vault Server listening on port ${PORT}`);
+
     try {
         await adminBot.launch();
         console.log('🛠️ Admin Bot launched');
+
+        await adminBot.telegram.setMyCommands([
+            { command: 'start', description: 'Welcome & get started' },
+            { command: 'settings', description: 'Channel, ads & lock settings' },
+            { command: 'post', description: 'Create & publish a new video post' },
+            { command: 'stats', description: 'Check total & per-video views' }
+        ]);
+        console.log('📋 Admin Bot slash commands registered');
     } catch (err) {
         console.error('❌ Admin Bot launch error:', err.message);
     }
