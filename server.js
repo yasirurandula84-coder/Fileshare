@@ -108,7 +108,7 @@ const mediaVaultSchema = new mongoose.Schema({
     targetChannel: { type: String, required: true },
     caption: { type: String, default: '' },
     thumbFileId: { type: String, required: true },
-    mediaItems: [{
+    vaultItems: [{
         msgId: Number,
         type: String // 'video' | 'document' | 'photo'
     }],
@@ -697,7 +697,7 @@ async function publishDraft(ctx) {
             targetChannel: partner.targetChannel,
             caption: session.draft.caption,
             thumbFileId: session.draft.thumbFileId,
-            mediaItems: session.draft.mediaItems,
+            vaultItems: session.draft.mediaItems,
             protectContent: partner.protectContent,
             autoDeleteMinutes: partner.autoDeleteMinutes
         });
@@ -765,7 +765,7 @@ async function deliverVaultContent(ctx, vaultDoc) {
     const statusMsg = await ctx.reply('⚡ <b>Unlocking Vault stream...</b>', { parse_mode: 'HTML' });
     const deliveredMsgIds = [];
 
-    for (const item of vaultDoc.mediaItems) {
+    for (const item of vaultDoc.vaultItems) {
         try {
             const sent = await videoBot.telegram.copyMessage(
                 ctx.chat.id,
