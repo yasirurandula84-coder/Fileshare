@@ -96,7 +96,7 @@ mongoose.connect(MONGO_URI)
 const partnerAdminSchema = new mongoose.Schema({
     adminId: { type: String, required: true, unique: true },
     targetChannel: { type: String, default: '' },
-    adLinks: { type: [String], default: [] }, // Up to 3 ad links
+    adLinks: { type: [String], default: [] },
     protectContent: { type: Boolean, default: true },
     autoDeleteMinutes: { type: Number, default: 30 },
     updatedAt: { type: Date, default: Date.now }
@@ -130,7 +130,7 @@ const unlockTicketSchema = new mongoose.Schema({
     ticket: { type: String, required: true, unique: true },
     token: { type: String, required: true },
     userId: { type: String, required: true },
-    createdAt: { type: Date, default: Date.now, expires: 900 } // Valid 15 mins
+    createdAt: { type: Date, default: Date.now, expires: 900 }
 });
 
 delete mongoose.models.MediaVault;
@@ -155,13 +155,21 @@ async function getOrCreatePartner(adminId) {
 const adminBot = new Telegraf(ADMIN_BOT_TOKEN);
 const videoBot = new Telegraf(VIDEO_BOT_TOKEN);
 
+adminBot.catch((err, ctx) => {
+    console.error(`❌ AdminBot error on ${ctx.updateType}:`, err);
+});
+
+videoBot.catch((err, ctx) => {
+    console.error(`❌ VideoBot error on ${ctx.updateType}:`, err);
+});
+
 const adminSessions = new Map();
 
 function getSession(adminId) {
     const key = String(adminId);
     if (!adminSessions.has(key)) {
         adminSessions.set(key, {
-            mode: null, // 'set_channel' | 'set_ad_1' | 'set_ad_2' | 'set_ad_3' | 'upload_thumb' | 'upload_caption' | 'upload_media'
+            mode: null,
             draft: {
                 thumbFileId: null,
                 caption: '',
@@ -296,7 +304,6 @@ async function sendStatsView(ctx, edit = false) {
     return ctx.reply(text, { parse_mode: 'HTML', ...kb });
 }
 
-// Slash Commands
 adminBot.start(async (ctx) => {
     const session = getSession(ctx.from.id);
     session.mode = null;
@@ -347,7 +354,6 @@ adminBot.command('cancel', async (ctx) => {
     return sendAdminPanel(ctx, false);
 });
 
-// Inline Callbacks
 adminBot.action('adm_open_panel', async (ctx) => {
     await ctx.answerCbQuery().catch(() => {});
     const session = getSession(ctx.from.id);
@@ -446,7 +452,6 @@ adminBot.action('adm_start_upload', async (ctx) => {
     await startUploadFlow(ctx);
 });
 
-// Channel Picker Result Handler
 adminBot.on('chat_shared', async (ctx) => {
     const shared = ctx.message.chat_shared;
     if (!shared || shared.request_id !== 101) return;
@@ -491,7 +496,6 @@ adminBot.on('chat_shared', async (ctx) => {
     return sendAdminPanel(ctx, false);
 });
 
-// Media & Text Handlers for Upload / Settings
 adminBot.on('photo', async (ctx) => {
     const session = getSession(ctx.from.id);
 
@@ -790,7 +794,7 @@ async function deliverVaultContent(ctx, vaultDoc) {
             );
             deliveredMsgIds.push(sent.message_id);
         } catch (err) {
-            console.error('Delivery error:', err.message);
+            console.error('❌ VideoBot copyMessage error:', err.message);
         }
     }
 
@@ -799,7 +803,7 @@ async function deliverVaultContent(ctx, vaultDoc) {
     if (deliveredMsgIds.length === 0) {
         return ctx.reply(
             '⚠️ <b>Warning:</b> Could not deliver media from Vault DB.\n' +
-            '👉 Ensure <b>Video Bot</b> is an <b>Administrator</b> in <code>DB_CHANNEL_ID</code>.',
+            '👉 Ensure <b>Video Bot</b> is added as an <b>Administrator</b> in <code>DB_CHANNEL_ID</code>.',
             { parse_mode: 'HTML' }
         );
     }
@@ -809,7 +813,6 @@ async function deliverVaultContent(ctx, vaultDoc) {
         { parse_mode: 'HTML' }
     );
 
-    // Increment full view counter on successful delivery
     await VaultPost.updateOne({ _id: vaultDoc._id }, { $inc: { views: 1 } });
 
     const delayMs = (vaultDoc.autoDeleteMinutes || 30) * 60 * 1000;
@@ -822,7 +825,11 @@ async function deliverVaultContent(ctx, vaultDoc) {
 }
 
 videoBot.start(async (ctx) => {
-    const payload = (ctx.startPayload || '').trim();
+    const rawText = (ctx.message && ctx.message.text) ? ctx.message.text.trim() : '';
+    const textPayload = rawText.includes(' ') ? rawText.split(/\s+/).slice(1).join(' ').trim() : '';
+    const payload = String(ctx.startPayload || ctx.payload || textPayload || '').trim();
+
+    console.log(`📥 VideoBot /start from user=${ctx.from && ctx.from.id}, payload="${payload}"`);
 
     if (!payload) {
         return ctx.reply(
@@ -832,9 +839,8 @@ videoBot.start(async (ctx) => {
         );
     }
 
-    // Verified Mini App unlock ticket flow: unlock_<ticketId>
     if (payload.startsWith('unlock_')) {
-        const ticketId = payload.replace('unlock_', '');
+        const ticketId = payload.replace('unlock_', '').trim();
         const ticketDoc = await UnlockTicket.findOne({ ticket: ticketId, userId: String(ctx.from.id) });
 
         if (!ticketDoc) {
@@ -858,7 +864,6 @@ videoBot.start(async (ctx) => {
         return deliverVaultContent(ctx, vaultDoc);
     }
 
-    // Initial entry from channel's "Watch Full Video" button: ?start=<token>
     const vaultDoc = await VaultPost.findOne({ token: payload });
     if (!vaultDoc) {
         return ctx.reply(
@@ -886,9 +891,9 @@ videoBot.start(async (ctx) => {
     );
 });
 
-// Keep Video Bot strictly command-free
-videoBot.on('message', async (ctx, next) => {
-    if (ctx.message && ctx.message.text && ctx.message.text.startsWith('/')) {
+// Ignore other slash commands silently while keeping normal messages & callbacks intact
+videoBot.on('text', async (ctx, next) => {
+    if (ctx.message.text.trim().startsWith('/')) {
         return;
     }
     return next();
@@ -1226,26 +1231,32 @@ app.post('/api/issue-unlock', async (req, res) => {
 app.listen(PORT, async () => {
     console.log(`🌐 Vault Server listening on port ${PORT}`);
 
-    try {
-        await adminBot.launch();
-        console.log('🛠️ Admin Bot launched');
+    const [admRes, vidRes] = await Promise.allSettled([
+        adminBot.launch(),
+        videoBot.launch()
+    ]);
 
-        await adminBot.telegram.setMyCommands([
-            { command: 'start', description: 'Welcome & get started' },
-            { command: 'settings', description: 'Channel, ads & lock settings' },
-            { command: 'post', description: 'Create & publish a new video post' },
-            { command: 'stats', description: 'Check total & per-video views' }
-        ]);
-        console.log('📋 Admin Bot slash commands registered');
-    } catch (err) {
-        console.error('❌ Admin Bot launch error:', err.message);
+    if (admRes.status === 'fulfilled') {
+        console.log('🛠️ Admin Bot launched');
+        try {
+            await adminBot.telegram.setMyCommands([
+                { command: 'start', description: 'Welcome & get started' },
+                { command: 'settings', description: 'Channel, ads & lock settings' },
+                { command: 'post', description: 'Create & publish a new video post' },
+                { command: 'stats', description: 'Check total & per-video views' }
+            ]);
+            console.log('📋 Admin Bot slash commands registered');
+        } catch (err) {
+            console.error('❌ setMyCommands error:', err.message);
+        }
+    } else {
+        console.error('❌ Admin Bot launch error:', admRes.reason && admRes.reason.message);
     }
 
-    try {
-        await videoBot.launch();
+    if (vidRes.status === 'fulfilled') {
         console.log('📦 Video Bot launched (command-free mode)');
-    } catch (err) {
-        console.error('❌ Video Bot launch error:', err.message);
+    } else {
+        console.error('❌ Video Bot launch error:', vidRes.reason && vidRes.reason.message);
     }
 });
 
