@@ -1,0 +1,14 @@
+{
+  "name": "vault-multi-tenant-bots",
+  "version": "1.0.0",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.5",
+    "express": "^4.21.0",
+    "mongoose": "^8.8.0",
+    "telegraf": "^4.16.3"
+  }
+}
